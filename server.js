@@ -1317,52 +1317,151 @@ app.post('/api/infinitepay/checkout', async (req, res) => {
 
     const corpo = req.body || {};
     const nsu = Number(corpo.order_nsu);
-    const itensLink = Array.isArray(corpo.items) ? corpo.items : [];
-    if (!Number.isInteger(nsu) || itensLink.length === 0) {
-      return res.status(400).json({ error: 'Dados do pagamento inválidos.' });
+    if (!Number.isInteger(nsu)) {
+      return res.status(400).json({ error: 'Número do pedido inválido.' });
     }
 
     const pedido = await PedidoOnline.findOne({ numeroPedidoOnline: nsu });
     if (!pedido) return res.status(404).json({ error: 'Pedido não encontrado.' });
-    if (pedido.status !== 'AGUARDANDO_PAGAMENTO') {
+
+    const statusAtual = String(pedido.status || 'AGUARDANDO_PAGAMENTO').toUpperCase();
+    if (statusAtual !== 'AGUARDANDO_PAGAMENTO') {
       return res.status(400).json({ error: 'Este pedido não está aguardando pagamento.' });
     }
 
-    let somaCentavos = 0;
-    for (const it of itensLink) {
-      const preco = Number(it.price);
-      const qtd = Number(it.quantity || 1);
-      if (!Number.isInteger(preco) || preco < 0 || !Number.isInteger(qtd) || qtd <= 0) {
-        return res.status(400).json({ error: 'Itens do pagamento inválidos.' });
+    const handle = String(process.env.INFINITEPAY_HANDLE || corpo.handle || '')
+      .replace(/^[$@]+/, '')
+      .trim();
+
+    if (!handle) {
+      console.error('[PAGAMENTO] INFINITEPAY_HANDLE não configurado no Render.');
+      return res.status(500).json({ error: 'Pagamento online indisponível no momento. Fale conosco no WhatsApp.' });
+    }
+
+    // Monta os itens diretamente do pedido no banco (garante soma exata com valorTotal)
+    const valorTotalCentavos = Math.round(Number(pedido.valorTotal || 0) * 100);
+    const freteCentavos = Math.round(Number(pedido.freteValor || 0) * 100);
+    const itensTargetCentavos = Math.max(0, valorTotalCentavos - freteCentavos);
+
+    const itensBrutos = Array.isArray(pedido.itens) ? pedido.itens : [];
+    const subtotalOriginal = itensBrutos.reduce(
+      (acc, it) => acc + Number(it.preco || 0) * (parseInt(it.quantidade, 10) || 1),
+      0
+    );
+
+    let items = [];
+    if (itensBrutos.length > 0 && subtotalOriginal > 0 && itensTargetCentavos > 0) {
+      const fator = (itensTargetCentavos / 100) / subtotalOriginal;
+      items = itensBrutos
+        .map((it) => ({
+          quantity: Math.max(1, parseInt(it.quantidade, 10) || 1),
+          price: Math.round(Number(it.preco || 0) * fator * 100),
+          description: String(it.nome || 'Produto Ótica Elos').trim().slice(0, 120)
+        }))
+        .filter((it) => it.price > 0);
+    }
+
+    // Ajuste fino de 1–2 centavos por arredondamento de desconto percentual
+    const somaItens = items.reduce((acc, it) => acc + it.price * it.quantity, 0);
+    if (items.length > 0 && somaItens !== itensTargetCentavos) {
+      const diff = itensTargetCentavos - somaItens;
+      if (items[0].quantity === 1 && items[0].price + diff > 0) {
+        items[0].price += diff;
+      } else {
+        items = [];
       }
-      somaCentavos += preco * qtd;
-    }
-    const esperado = Math.round(Number(pedido.valorTotal) * 100);
-    if (Math.abs(somaCentavos - esperado) > itensLink.length) {
-      return res.status(400).json({ error: 'O valor do pagamento não confere com o pedido.' });
     }
 
-    const handle = process.env.INFINITEPAY_HANDLE || corpo.handle;
-    if (!handle) return res.status(500).json({ error: 'Handle da InfinitePay não configurado.' });
+    // Fallback seguro caso o pedido antigo não tenha preços por item
+    if (items.length === 0 && itensTargetCentavos > 0) {
+      const resumo = itensBrutos.map((i) => i.nome).filter(Boolean).join(', ').slice(0, 120);
+      items.push({
+        quantity: 1,
+        price: itensTargetCentavos,
+        description: resumo || `Pedido #${pedido.numeroPedidoOnline}`
+      });
+    }
 
-    const resposta = await fetch('https://api.checkout.infinitepay.io/links', {
+    if (freteCentavos > 0) {
+      items.push({
+        quantity: 1,
+        price: freteCentavos,
+        description: `Frete: ${pedido.freteTipo || 'Entrega'}`
+      });
+    }
+
+    const totalFinalCentavos = items.reduce((acc, it) => acc + it.price * it.quantity, 0);
+    if (items.length === 0 || totalFinalCentavos < 100) {
+      return res.status(400).json({ error: 'O valor mínimo para pagamento online é R$ 1,00.' });
+    }
+
+    // Dados opcionais do cliente
+    const telLimpo = String(pedido.clienteTelefone || '').replace(/\D/g, '');
+    const customer = {};
+    if (pedido.clienteNome) customer.name = String(pedido.clienteNome).trim();
+    if (telLimpo.length >= 10) {
+      customer.phone_number = telLimpo.startsWith('55') ? `+${telLimpo}` : `+55${telLimpo}`;
+    }
+
+    const payloadGateway = {
+      handle,
+      order_nsu: String(pedido.numeroPedidoOnline),
+      items,
+      ...(Object.keys(customer).length > 0 ? { customer } : {}),
+      ...(corpo.redirect_url && String(corpo.redirect_url).startsWith('https://')
+        ? { redirect_url: corpo.redirect_url }
+        : {}),
+      ...(process.env.INFINITEPAY_WEBHOOK_URL
+        ? { webhook_url: process.env.INFINITEPAY_WEBHOOK_URL }
+        : {})
+    };
+
+    const checkoutUrl =
+      process.env.INFINITEPAY_CHECKOUT_URL ||
+      'https://api.infinitepay.io/invoices/public/checkout/links';
+
+    const headersGateway = {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json'
+    };
+
+    // Só envia X-Api-Key se você configurar INFINITEPAY_API_KEY no Render
+    if (process.env.INFINITEPAY_API_KEY) {
+      headersGateway['X-Api-Key'] = process.env.INFINITEPAY_API_KEY.trim();
+    }
+
+    const resposta = await fetch(checkoutUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        ...(req.headers.authorization ? { 'Authorization': req.headers.authorization } : {})
-      },
-      body: JSON.stringify({ ...corpo, handle })
+      headers: headersGateway,
+      body: JSON.stringify(payloadGateway)
     });
 
-    const dados = await resposta.json().catch(() => ({}));
-    if (!resposta.ok) {
-      return res.status(resposta.status).json(dados);
+    const texto = await resposta.text();
+    let dados = {};
+    try {
+      dados = texto ? JSON.parse(texto) : {};
+    } catch {
+      dados = { raw: texto };
     }
-    res.json(dados);
+
+    if (!resposta.ok) {
+      console.error('[PAGAMENTO] Erro do gateway:', resposta.status, dados);
+      // Nunca devolve 401 do gateway como se fosse sessão expirada do cliente
+      return res.status(502).json({
+        error: 'Não foi possível gerar o link de pagamento no momento. Tente novamente ou finalize pelo WhatsApp.'
+      });
+    }
+
+    const url = dados.url || dados.link || dados?.data?.url;
+    if (!url) {
+      console.error('[PAGAMENTO] Gateway respondeu sem URL:', dados);
+      return res.status(502).json({ error: 'Link de pagamento indisponível no momento.' });
+    }
+
+    return res.json({ url });
   } catch (err) {
-    console.error('Erro ao comunicar com InfinitePay:', err);
-    res.status(500).json({ error: 'Falha ao gerar link de pagamento na InfinitePay.' });
+    console.error('[PAGAMENTO] Erro interno:', err);
+    return res.status(500).json({ error: 'Erro interno ao preparar o pagamento.' });
   }
 });
 
