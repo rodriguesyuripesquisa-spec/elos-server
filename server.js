@@ -1309,6 +1309,7 @@ app.patch('/api/meus-pedidos/:id/cancelar', exigirCliente, async (req, res) => {
   }
 });
 
+// 🟢 Rota de geração do link de pagamento (blindada: monta valores pelo banco e não repassa JWT do cliente)
 app.post('/api/infinitepay/checkout', async (req, res) => {
   try {
     if (limitar(`pay:${req.ip}`, 20)) {
@@ -1338,7 +1339,7 @@ app.post('/api/infinitepay/checkout', async (req, res) => {
       return res.status(500).json({ error: 'Pagamento online indisponível no momento. Fale conosco no WhatsApp.' });
     }
 
-    // Monta os itens diretamente do pedido no banco (garante soma exata com valorTotal)
+    // Monta os itens diretamente do pedido no banco (evita divergência de centavos)
     const valorTotalCentavos = Math.round(Number(pedido.valorTotal || 0) * 100);
     const freteCentavos = Math.round(Number(pedido.freteValor || 0) * 100);
     const itensTargetCentavos = Math.max(0, valorTotalCentavos - freteCentavos);
@@ -1372,7 +1373,7 @@ app.post('/api/infinitepay/checkout', async (req, res) => {
       }
     }
 
-    // Fallback seguro caso o pedido antigo não tenha preços por item
+    // Fallback caso pedido antigo não tenha preços por item
     if (items.length === 0 && itensTargetCentavos > 0) {
       const resumo = itensBrutos.map((i) => i.nome).filter(Boolean).join(', ').slice(0, 120);
       items.push({
@@ -1425,7 +1426,6 @@ app.post('/api/infinitepay/checkout', async (req, res) => {
       'Accept': 'application/json'
     };
 
-    // Só envia X-Api-Key se você configurar INFINITEPAY_API_KEY no Render
     if (process.env.INFINITEPAY_API_KEY) {
       headersGateway['X-Api-Key'] = process.env.INFINITEPAY_API_KEY.trim();
     }
@@ -1446,7 +1446,6 @@ app.post('/api/infinitepay/checkout', async (req, res) => {
 
     if (!resposta.ok) {
       console.error('[PAGAMENTO] Erro do gateway:', resposta.status, dados);
-      // Nunca devolve 401 do gateway como se fosse sessão expirada do cliente
       return res.status(502).json({
         error: 'Não foi possível gerar o link de pagamento no momento. Tente novamente ou finalize pelo WhatsApp.'
       });
