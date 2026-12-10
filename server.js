@@ -163,7 +163,7 @@ async function proximoNumeroPedidoOnline() {
     const semente = Math.max((ultimo && ultimo.numeroPedidoOnline) || 0, 999);
     await Contador.updateOne({ _id: 'pedidoOnline' }, { $setOnInsert: { seq: semente } }, { upsert: true }).catch(() => {});
   } catch (e) { /* segue para o incremento */ }
-  const doc = await Contador.findOneAndUpdate({ _id: 'pedidoOnline' }, { $inc: { seq: 1 } }, { upsert: true, new: true });
+  const doc = await Contador.findOneAndUpdate({ _id: 'pedidoOnline' }, { $inc: { seq: 1 } }, { upsert: true, returnDocument: 'after' });
   return doc.seq;
 }
 
@@ -173,7 +173,7 @@ async function proximoNumeroVenda() {
     const semente = Math.max((ultima && ultima.numeroPedido) || 0, 1999);
     await Contador.updateOne({ _id: 'vendaNumeroPedido' }, { $setOnInsert: { seq: semente } }, { upsert: true }).catch(() => {});
   } catch (e) { /* segue para o incremento */ }
-  const doc = await Contador.findOneAndUpdate({ _id: 'vendaNumeroPedido' }, { $inc: { seq: 1 } }, { upsert: true, new: true });
+  const doc = await Contador.findOneAndUpdate({ _id: 'vendaNumeroPedido' }, { $inc: { seq: 1 } }, { upsert: true, returnDocument: 'after' });
   return doc.seq;
 }
 
@@ -464,7 +464,6 @@ async function ehUltimoAdminAtivo(id) {
 
 app.put('/api/funcionarios/:id', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => {
   try {
-    // Se autenticado como VENDEDOR, só pode editar os próprios dados (sem mudar cargo/ativo)
     if (req.usuario && req.usuario.cargo !== 'ADMIN' && req.usuario.id !== req.params.id) {
       return res.status(403).json({ error: 'Você só pode editar suas próprias credenciais.' });
     }
@@ -483,7 +482,7 @@ app.put('/api/funcionarios/:id', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req
       return res.status(400).json({ error: 'Não é possível rebaixar ou desativar o único administrador ativo.' });
     }
 
-    const func = await Funcionario.findByIdAndUpdate(req.params.id, dados, { new: true }).select('-senha');
+    const func = await Funcionario.findByIdAndUpdate(req.params.id, dados, { returnDocument: 'after' }).select('-senha');
     if (!func) return res.status(404).json({ error: 'Funcionário não encontrado.' });
     res.json(func);
   } catch (err) {
@@ -520,7 +519,6 @@ const FRETES = {
 };
 const PREFIXOS_MOTOBOY = ['60', '61'];
 
-// 🟢 Cache de cotação por CEP (15 min): garante que /api/frete e calcularPedido cobrem o mesmo valor
 const cacheFrete = new Map();
 const TTL_FRETE_MS = 15 * 60 * 1000;
 
@@ -587,7 +585,7 @@ async function devolverUsoCupom(filtro, cpfLimpo) {
   const c = await Cupom.findOneAndUpdate(
     { ...filtro, usosAtuais: { $gt: 0 } },
     { $inc: { usosAtuais: -1 }, ...(cpfLimpo ? { $pull: { cpfsUtilizados: cpfLimpo } } : {}) },
-    { new: true }
+    { returnDocument: 'after' }
   );
   if (c && !c.ativo && (c.usosAtuais + 1) >= (c.limiteUso ?? 1)) {
     await Cupom.updateOne({ _id: c._id }, { ativo: true });
@@ -607,7 +605,6 @@ function precoPromocional(produto, promocoes) {
 async function calcularPedido({ itens, cupomCodigo, cpf, freteId, cep }) {
   if (!Array.isArray(itens) || itens.length === 0) throw new ErroNegocio('Carrinho vazio.');
 
-  // 🟢 Preserva quantidades de itens repetidos ou com campo `quantidade`
   const mapaQtd = new Map();
   for (const i of itens) {
     const id = String(i?.id || i?._id || '');
@@ -651,7 +648,6 @@ async function calcularPedido({ itens, cupomCodigo, cpf, freteId, cep }) {
 
   const subtotal = arred(itensFinais.reduce((s, i) => s + i.preco * i.quantidade, 0));
 
-  // Cupom
   let cupomDoc = null, descontoCupom = 0;
   const cpfLimpo = limparCpf(cpf);
   if (cupomCodigo) {
@@ -665,7 +661,6 @@ async function calcularPedido({ itens, cupomCodigo, cpf, freteId, cep }) {
     descontoCupom = arred(descontoCupom);
   }
 
-  // 🟢 Frete calculado pela mesma função da rota /api/frete
   const idFrete = freteId || 'retirada';
   let frete;
   if (idFrete === 'retirada') {
@@ -685,7 +680,6 @@ async function calcularPedido({ itens, cupomCodigo, cpf, freteId, cep }) {
   return { itensFinais, subtotal, descontoCupom, valorTotal, frete, cupomDoc, cpfLimpo };
 }
 
-// 🟢 Estoque: baixa (-1) ou devolve (+1) respeitando a quantidade de cada item
 async function ajustarEstoquePedido(itens, direcao) {
   for (const it of itens || []) {
     if (!it || !mongoose.isValidObjectId(it.id)) continue;
@@ -699,6 +693,29 @@ async function ajustarEstoquePedido(itens, direcao) {
       await Produto.updateOne({ _id: it.id }, { $inc: { quantidade: qtd } });
     }
   }
+}
+
+// 🟢 Helper compartilhado para aprovar pedido e dar baixa no estoque apenas uma vez
+async function marcarPedidoComoPago(numeroPedido, dadosPagamento = {}) {
+  const nsu = Number(numeroPedido);
+  if (!Number.isInteger(nsu)) return null;
+
+  const pedido = await PedidoOnline.findOne({ numeroPedidoOnline: nsu });
+  if (!pedido) return null;
+
+  const statusAtual = String(pedido.status || 'AGUARDANDO_PAGAMENTO').toUpperCase();
+  if (statusAtual === 'AGUARDANDO_PAGAMENTO') {
+    const atualizacao = {
+      status: 'PAGO',
+      ...(dadosPagamento.transaction_nsu ? { infinitePayId: String(dadosPagamento.transaction_nsu) } : {})
+    };
+    if (!pedido.estoqueBaixado) {
+      await ajustarEstoquePedido(pedido.itens, -1);
+      atualizacao.estoqueBaixado = true;
+    }
+    return PedidoOnline.findByIdAndUpdate(pedido._id, atualizacao, { returnDocument: 'after' });
+  }
+  return pedido;
 }
 
 app.get('/api/cupons', exigirEquipe(['ADMIN']), async (req, res) => {
@@ -745,7 +762,7 @@ app.put('/api/cupons/:id', exigirEquipe(['ADMIN']), async (req, res) => {
     if (typeof dados.dataFim === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dados.dataFim)) {
       dados.dataFim = new Date(`${dados.dataFim}T23:59:59-03:00`);
     }
-    const cupomEditado = await Cupom.findByIdAndUpdate(req.params.id, dados, { new: true });
+    const cupomEditado = await Cupom.findByIdAndUpdate(req.params.id, dados, { returnDocument: 'after' });
     if (!cupomEditado) return res.status(404).json({ error: 'Cupom não encontrado.' });
     res.json(cupomEditado);
   } catch (err) { res.status(500).json({ error: 'Erro' }); }
@@ -1013,14 +1030,13 @@ app.post('/api/clientes', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) 
   } catch (e) { res.status(500).json({ error: 'Erro' }); }
 });
 
-// 🟢 Propaga nome e CPF para as vendas considerando CPF com e sem máscara
 app.put('/api/clientes/:id', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => {
   try {
     const { senha, tokenRecuperacao, tokenExpiraEm, _id, ...dados } = req.body;
     const antigo = await Cliente.findById(req.params.id);
     if (!antigo) return res.status(404).json({ error: 'Não encontrado' });
 
-    const atualizado = await Cliente.findByIdAndUpdate(req.params.id, dados, { new: true });
+    const atualizado = await Cliente.findByIdAndUpdate(req.params.id, dados, { returnDocument: 'after' });
 
     const digitosAntigo = limparCpf(antigo.cpf);
     const filtroVendas = digitosAntigo.length === 11
@@ -1060,7 +1076,6 @@ app.get('/api/vendas', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => 
   } catch (err) { res.status(500).json({ error: 'Erro' }); }
 });
 
-// 🟢 Usa contador atômico para numeroPedido
 app.post('/api/vendas', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => {
   try {
     const proximoNumero = await proximoNumeroVenda();
@@ -1070,10 +1085,10 @@ app.post('/api/vendas', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) =>
 });
 
 app.patch('/api/vendas/:id', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => {
-  try { res.json(await Venda.findByIdAndUpdate(req.params.id, req.body, { new: true })); } catch (err) { res.status(500).json({ error: 'Erro' }); }
+  try { res.json(await Venda.findByIdAndUpdate(req.params.id, req.body, { returnDocument: 'after' })); } catch (err) { res.status(500).json({ error: 'Erro' }); }
 });
 app.put('/api/vendas/:id', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => {
-  try { res.json(await Venda.findByIdAndUpdate(req.params.id, req.body, { new: true })); } catch (err) { res.status(500).json({ error: 'Erro' }); }
+  try { res.json(await Venda.findByIdAndUpdate(req.params.id, req.body, { returnDocument: 'after' })); } catch (err) { res.status(500).json({ error: 'Erro' }); }
 });
 app.delete('/api/vendas/:id', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => {
   try { await Venda.findByIdAndDelete(req.params.id); res.json({ message: 'Excluída' }); } catch (err) { res.status(500).json({ error: 'Erro' }); }
@@ -1083,7 +1098,7 @@ app.get('/api/ordens_servico', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, 
 app.get('/api/ordens_servico/pedido/:numeroPedido', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => { try { const ordens = await OrdemServico.find({ numeroPedido: req.params.numeroPedido }); res.json(ordens); } catch (err) { res.status(500).json({ error: 'Erro' }); } });
 app.get('/api/ordens_servico/:id', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => { try { const os = await OrdemServico.findById(req.params.id); if (!os) return res.status(404).json({ error: 'Não encontrada' }); res.json(os); } catch (err) { res.status(500).json({ error: 'Erro' }); } });
 app.post('/api/ordens_servico', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => { try { const novaOS = new OrdemServico(req.body); await novaOS.save(); res.status(201).json(novaOS); } catch (err) { res.status(500).json({ error: 'Erro' }); } });
-app.put('/api/ordens_servico/:id', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => { try { const osEditada = await OrdemServico.findByIdAndUpdate(req.params.id, req.body, { new: true }); res.json(osEditada); } catch (err) { res.status(500).json({ error: 'Erro' }); } });
+app.put('/api/ordens_servico/:id', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => { try { const osEditada = await OrdemServico.findByIdAndUpdate(req.params.id, req.body, { returnDocument: 'after' }); res.json(osEditada); } catch (err) { res.status(500).json({ error: 'Erro' }); } });
 app.delete('/api/ordens_servico/:id', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => { try { await OrdemServico.findByIdAndDelete(req.params.id); res.json({ message: 'Excluída' }); } catch (err) { res.status(500).json({ error: 'Erro' }); } });
 
 // =========================================================================
@@ -1209,7 +1224,6 @@ app.get('/api/despesas', exigirEquipe(['ADMIN']), async (req, res) => {
   try { res.json(await Despesa.find().sort({ vencimento: -1 })); } catch (err) { res.status(500).json({ error: 'Erro' }); }
 });
 
-// 🟢 Suporta tanto objeto único quanto array de despesas (parcelamento em Despesas.jsx)
 app.post('/api/despesas', exigirEquipe(['ADMIN']), async (req, res) => {
   try {
     if (Array.isArray(req.body)) {
@@ -1222,13 +1236,12 @@ app.post('/api/despesas', exigirEquipe(['ADMIN']), async (req, res) => {
 });
 
 app.patch('/api/despesas/:id', exigirEquipe(['ADMIN']), async (req, res) => {
-  try { res.json(await Despesa.findByIdAndUpdate(req.params.id, req.body, { new: true })); } catch (err) { res.status(500).json({ error: 'Erro' }); }
+  try { res.json(await Despesa.findByIdAndUpdate(req.params.id, req.body, { returnDocument: 'after' })); } catch (err) { res.status(500).json({ error: 'Erro' }); }
 });
 app.delete('/api/despesas/:id', exigirEquipe(['ADMIN']), async (req, res) => {
   try { await Despesa.findByIdAndDelete(req.params.id); res.json({ message: 'Excluída' }); } catch (err) { res.status(500).json({ error: 'Erro' }); }
 });
 
-// GET /api/produtos permanece público (catálogo da loja virtual)
 app.get('/api/produtos', async (req, res) => {
   try {
     const listaProdutos = await Produto.find({}).select('nome preco categoria quantidade referencia foto fotos descricao').lean().sort({ nome: 1 });
@@ -1241,7 +1254,7 @@ app.post('/api/produtos', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) 
   try { res.json(await new Produto(req.body).save()); } catch (err) { res.status(400).json({ error: 'Erro ao salvar produto.' }); }
 });
 app.put('/api/produtos/:id', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => {
-  try { res.json(await Produto.findByIdAndUpdate(req.params.id, req.body, { new: true })); } catch (err) { res.status(500).json({ error: 'Erro' }); }
+  try { res.json(await Produto.findByIdAndUpdate(req.params.id, req.body, { returnDocument: 'after' })); } catch (err) { res.status(500).json({ error: 'Erro' }); }
 });
 app.delete('/api/produtos/:id', exigirEquipe(['ADMIN', 'VENDEDOR']), async (req, res) => {
   try { await Produto.findByIdAndDelete(req.params.id); res.json({ message: 'Removido' }); } catch (err) { res.status(500).json({ error: 'Erro' }); }
@@ -1271,6 +1284,42 @@ app.get('/api/meus-pedidos', exigirCliente, async (req, res) => {
     res.json(pedidos);
   } catch (err) {
     res.status(500).json({ error: 'Erro ao buscar seus pedidos.' });
+  }
+});
+
+// 🟢 Área do Cliente: permite atualizar os próprios dados cadastrais
+app.put('/api/meus-dados', exigirCliente, async (req, res) => {
+  try {
+    const cliente = await Cliente.findById(req.cliente.id);
+    if (!cliente) return res.status(404).json({ error: 'Cliente não encontrado.' });
+
+    const nome = String(req.body.nome || '').trim().toUpperCase();
+    const telefone = String(req.body.telefone || '').trim();
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const endereco = String(req.body.endereco || '').trim();
+    const novaSenha = String(req.body.novaSenha || '').trim();
+
+    if (nome.length < 3) return res.status(400).json({ error: 'Informe seu nome completo.' });
+    if (!emailValido(email)) return res.status(400).json({ error: 'Informe um e-mail válido.' });
+
+    const emailEmUso = await Cliente.findOne({ email, _id: { $ne: cliente._id } }).collation({ locale: 'pt', strength: 2 });
+    if (emailEmUso) return res.status(409).json({ error: 'Este e-mail já está em uso por outra conta.' });
+
+    cliente.nome = nome;
+    cliente.telefone = telefone;
+    cliente.email = email;
+    cliente.endereco = endereco;
+
+    if (novaSenha) {
+      if (novaSenha.length < 6) return res.status(400).json({ error: 'A nova senha precisa ter no mínimo 6 caracteres.' });
+      cliente.senha = await gerarHash(novaSenha);
+    }
+
+    await cliente.save();
+    return res.json(comTokenCliente(cliente));
+  } catch (err) {
+    console.error('Erro ao atualizar dados do cliente:', err);
+    return res.status(500).json({ error: 'Erro ao salvar seus dados.' });
   }
 });
 
@@ -1309,7 +1358,7 @@ app.patch('/api/meus-pedidos/:id/cancelar', exigirCliente, async (req, res) => {
   }
 });
 
-// 🟢 Rota de geração do link de pagamento (blindada: monta valores pelo banco e não repassa JWT do cliente)
+// 🟢 Geração do link de pagamento (sem phone_number para não quebrar por telefone incorreto no cadastro)
 app.post('/api/infinitepay/checkout', async (req, res) => {
   try {
     if (limitar(`pay:${req.ip}`, 20)) {
@@ -1339,7 +1388,7 @@ app.post('/api/infinitepay/checkout', async (req, res) => {
       return res.status(500).json({ error: 'Pagamento online indisponível no momento. Fale conosco no WhatsApp.' });
     }
 
-    // Monta os itens diretamente do pedido no banco (evita divergência de centavos)
+    // Monta os itens diretamente do pedido no banco (garante soma exata com valorTotal)
     const valorTotalCentavos = Math.round(Number(pedido.valorTotal || 0) * 100);
     const freteCentavos = Math.round(Number(pedido.freteValor || 0) * 100);
     const itensTargetCentavos = Math.max(0, valorTotalCentavos - freteCentavos);
@@ -1362,7 +1411,6 @@ app.post('/api/infinitepay/checkout', async (req, res) => {
         .filter((it) => it.price > 0);
     }
 
-    // Ajuste fino de 1–2 centavos por arredondamento de desconto percentual
     const somaItens = items.reduce((acc, it) => acc + it.price * it.quantity, 0);
     if (items.length > 0 && somaItens !== itensTargetCentavos) {
       const diff = itensTargetCentavos - somaItens;
@@ -1373,7 +1421,6 @@ app.post('/api/infinitepay/checkout', async (req, res) => {
       }
     }
 
-    // Fallback caso pedido antigo não tenha preços por item
     if (items.length === 0 && itensTargetCentavos > 0) {
       const resumo = itensBrutos.map((i) => i.nome).filter(Boolean).join(', ').slice(0, 120);
       items.push({
@@ -1396,25 +1443,19 @@ app.post('/api/infinitepay/checkout', async (req, res) => {
       return res.status(400).json({ error: 'O valor mínimo para pagamento online é R$ 1,00.' });
     }
 
-    // Dados opcionais do cliente
-    const telLimpo = String(pedido.clienteTelefone || '').replace(/\D/g, '');
-    const customer = {};
-    if (pedido.clienteNome) customer.name = String(pedido.clienteNome).trim();
-    if (telLimpo.length >= 10) {
-      customer.phone_number = telLimpo.startsWith('55') ? `+${telLimpo}` : `+55${telLimpo}`;
-    }
+    const webhookUrl =
+      process.env.INFINITEPAY_WEBHOOK_URL ||
+      `https://${req.get('host')}/api/webhooks/infinitepay`;
 
     const payloadGateway = {
       handle,
       order_nsu: String(pedido.numeroPedidoOnline),
       items,
-      ...(Object.keys(customer).length > 0 ? { customer } : {}),
+      ...(pedido.clienteNome ? { customer: { name: String(pedido.clienteNome).trim() } } : {}),
       ...(corpo.redirect_url && String(corpo.redirect_url).startsWith('https://')
         ? { redirect_url: corpo.redirect_url }
         : {}),
-      ...(process.env.INFINITEPAY_WEBHOOK_URL
-        ? { webhook_url: process.env.INFINITEPAY_WEBHOOK_URL }
-        : {})
+      ...(webhookUrl.startsWith('https://') ? { webhook_url: webhookUrl } : {})
     };
 
     const checkoutUrl =
@@ -1423,12 +1464,9 @@ app.post('/api/infinitepay/checkout', async (req, res) => {
 
     const headersGateway = {
       'Content-Type': 'application/json',
-      'Accept': 'application/json'
+      'Accept': 'application/json',
+      ...(process.env.INFINITEPAY_API_KEY ? { 'X-Api-Key': process.env.INFINITEPAY_API_KEY.trim() } : {})
     };
-
-    if (process.env.INFINITEPAY_API_KEY) {
-      headersGateway['X-Api-Key'] = process.env.INFINITEPAY_API_KEY.trim();
-    }
 
     const resposta = await fetch(checkoutUrl, {
       method: 'POST',
@@ -1445,7 +1483,7 @@ app.post('/api/infinitepay/checkout', async (req, res) => {
     }
 
     if (!resposta.ok) {
-      console.error('[PAGAMENTO] Erro do gateway:', resposta.status, dados);
+      console.error('[PAGAMENTO] Erro do gateway:', resposta.status, JSON.stringify(dados));
       return res.status(502).json({
         error: 'Não foi possível gerar o link de pagamento no momento. Tente novamente ou finalize pelo WhatsApp.'
       });
@@ -1453,7 +1491,7 @@ app.post('/api/infinitepay/checkout', async (req, res) => {
 
     const url = dados.url || dados.link || dados?.data?.url;
     if (!url) {
-      console.error('[PAGAMENTO] Gateway respondeu sem URL:', dados);
+      console.error('[PAGAMENTO] Gateway respondeu sem URL:', JSON.stringify(dados));
       return res.status(502).json({ error: 'Link de pagamento indisponível no momento.' });
     }
 
@@ -1461,6 +1499,64 @@ app.post('/api/infinitepay/checkout', async (req, res) => {
   } catch (err) {
     console.error('[PAGAMENTO] Erro interno:', err);
     return res.status(500).json({ error: 'Erro interno ao preparar o pagamento.' });
+  }
+});
+
+// 🟢 Webhook automático de confirmação de pagamento
+app.post('/api/webhooks/infinitepay', async (req, res) => {
+  try {
+    const corpo = req.body || {};
+    console.log('[WEBHOOK PAGAMENTO] Recebido:', JSON.stringify(corpo));
+
+    const orderNsu = corpo.order_nsu;
+    if (!orderNsu) return res.status(200).json({ received: true });
+
+    await marcarPedidoComoPago(orderNsu, {
+      transaction_nsu: corpo.transaction_nsu || corpo.invoice_slug || corpo.slug
+    });
+
+    return res.status(200).json({ received: true });
+  } catch (err) {
+    console.error('[WEBHOOK PAGAMENTO] Erro:', err);
+    return res.status(200).json({ received: true });
+  }
+});
+
+// 🟢 Verificação ativa ao retornar para /loja?order_nsu=...&transaction_nsu=...&slug=...
+app.post('/api/infinitepay/verificar-pagamento', async (req, res) => {
+  try {
+    const { order_nsu, transaction_nsu, slug } = req.body || {};
+    const handle = String(process.env.INFINITEPAY_HANDLE || '').replace(/^[$@]+/, '').trim();
+
+    if (!order_nsu || !transaction_nsu || !slug || !handle) {
+      return res.status(400).json({ paid: false, error: 'Parâmetros de verificação incompletos.' });
+    }
+
+    const checkUrl =
+      process.env.INFINITEPAY_PAYMENT_CHECK_URL ||
+      'https://api.infinitepay.io/invoices/public/checkout/payment_check';
+
+    const resp = await fetch(checkUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify({
+        handle,
+        order_nsu: String(order_nsu),
+        transaction_nsu: String(transaction_nsu),
+        slug: String(slug)
+      })
+    });
+
+    const dados = await resp.json().catch(() => ({}));
+    if (resp.ok && dados.paid === true) {
+      const pedidoAtualizado = await marcarPedidoComoPago(order_nsu, { transaction_nsu });
+      return res.json({ paid: true, pedido: pedidoAtualizado });
+    }
+
+    return res.json({ paid: false, detalhes: dados });
+  } catch (err) {
+    console.error('[VERIFICAR PAGAMENTO] Erro:', err);
+    return res.status(500).json({ paid: false, error: 'Erro ao verificar pagamento.' });
   }
 });
 
@@ -1486,7 +1582,7 @@ app.post('/api/pedidos_online', async (req, res) => {
           $inc: { usosAtuais: 1 },
           ...(calc.cpfLimpo ? { $addToSet: { cpfsUtilizados: calc.cpfLimpo } } : {})
         },
-        { new: true }
+        { returnDocument: 'after' }
       );
       if (!atualizado) throw new ErroNegocio('Este cupom não está mais disponível.');
       cupomConsumido = atualizado;
@@ -1551,7 +1647,7 @@ app.patch('/api/pedidos_online/:id/status', exigirEquipe(['ADMIN']), async (req,
       atualizacao.estoqueBaixado = true;
     }
 
-    const pedidoAtualizado = await PedidoOnline.findByIdAndUpdate(req.params.id, atualizacao, { new: true });
+    const pedidoAtualizado = await PedidoOnline.findByIdAndUpdate(req.params.id, atualizacao, { returnDocument: 'after' });
 
     if (status === 'CONCLUIDO' && pedidoAnterior.status !== 'CONCLUIDO') {
       const digitosCpf = limparCpf(pedidoAtualizado.clienteCpf);
@@ -1598,7 +1694,6 @@ app.patch('/api/pedidos_online/:id/status', exigirEquipe(['ADMIN']), async (req,
   }
 });
 
-// 🟢 Usa a mesma função `obterOpcoesFrete` do cálculo do pedido
 app.post('/api/frete', async (req, res) => {
   try {
     const cepDestinoLimpo = String((req.body && req.body.cepDestino) || '').replace(/\D/g, '');
@@ -1630,7 +1725,6 @@ async function usarMongoAuthState() {
   };
 
   let creds = await ler('creds');
-  // Migração suave da sessão legada (se existir em Configuracao)
   if (!creds) {
     const legado = await Configuracao.findOne({ chave: 'whatsapp_session_creds' }).lean();
     if (legado && legado.valor) {
@@ -1843,7 +1937,6 @@ async function verificarPosVendaTrintaDias() {
     const CHAVE = 'wa_enviados_posvenda';
     const enviados = await carregarEnviados(CHAVE, hoje);
 
-    // 🟢 Ignora vendas renegociadas e novos acordos de renegociação
     const vendas = await Venda.find({
       dataVenda: dataAlvoStr,
       renegociada: { $ne: true },
